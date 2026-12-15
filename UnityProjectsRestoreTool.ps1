@@ -13,6 +13,8 @@
 #      place: manifest Path and PoolPath are both relative to the projects root.
 #   3. Sizes of pooled files are checked against the manifest, then the finished folder is moved
 #      to <restore folder>\<project name> (never over an existing folder: "_2", "_3"... is added).
+#   A project may use several pools (manifest "SharedPools"; older manifests have one "SharedPool").
+#   A partial restore lists the archive, extracts only the chosen files and goes to <name>_partial.
 
 if ($MyInvocation.InvocationName -ne ".") {
     Write-Host "This file is part of UnityProjectsArchiveTool.ps1 - run that script and choose 'Restore Projects'." -ForegroundColor Yellow
@@ -102,8 +104,16 @@ function Get-ArchiveCatalog {
             continue
         }
 
-        $shared = Get-ManifestValue $m "SharedPool"
-        $pooledFiles = @(Get-ManifestValue $shared "Files" @())
+        # Pools this archive takes files from: "SharedPools" (several, 0.8+) or "SharedPool" (one).
+        # Each pooled file is tagged with its pool's archive name (PoolArchive).
+        $sharedList = @(Get-ManifestValue $m "SharedPools" @())
+        if ($sharedList.Count -eq 0 -and (Get-ManifestValue $m "SharedPool")) { $sharedList = @($m["SharedPool"]) }
+        $poolArchives = [System.Collections.Generic.List[string]]::new()
+        $pooledFiles = @(foreach ($shared in $sharedList) {
+                $poolName = [string](Get-ManifestValue $shared "Archive" "")
+                if ($poolName -and -not $poolArchives.Contains($poolName)) { $poolArchives.Add($poolName) }
+                foreach ($f in @(Get-ManifestValue $shared "Files" @())) { $f["PoolArchive"] = $poolName; $f }
+            })
         $inputBytes = [long](Get-ManifestValue $m "InputBytes" 0)
         $pooledBytes = [long](Get-ManifestValue $m "PooledBytes" 0)
         if ($pooledBytes -eq 0 -and $pooledFiles.Count -gt 0) {
@@ -134,18 +144,24 @@ function Get-ArchiveCatalog {
                 Verified     = [bool](Get-ManifestValue $m "Verified" $false)
                 SHA256       = [string](Get-ManifestValue $m "SHA256" "")
                 Health       = $null
-                PoolArchive  = [string](Get-ManifestValue $shared "Archive" "")
-                Pool         = $null
+                PoolArchive  = if ($poolArchives.Count) { $poolArchives[0] } else { "" }   # first pool ("" = self-contained)
+                PoolArchives = @($poolArchives)
+                Pool         = $null                                          # first pool's catalog entry
+                Pools        = [System.Collections.Generic.List[object]]::new()   # catalog entries of the pools found
             })
     }
 
     if ($manifests.Count -gt 5) { Write-Progress -Activity "Reading archive manifests" -Completed }
 
-    # Link projects to their pool (same folder + archive name)
+    # Link projects to their pools (same folder + archive name)
     foreach ($p in $projects) {
-        if (-not $p.PoolArchive) { continue }
-        $p.Pool = $pools | Where-Object { $_.Folder -eq $p.Folder -and $_.Archive -eq $p.PoolArchive } | Select-Object -First 1
-        if ($p.Pool) { $p.Pool.Users.Add($p) }
+        foreach ($name in $p.PoolArchives) {
+            $pool = $pools | Where-Object { $_.Folder -eq $p.Folder -and $_.Archive -eq $name } | Select-Object -First 1
+            if (-not $pool) { continue }
+            $p.Pools.Add($pool)
+            $pool.Users.Add($p)
+        }
+        if ($p.Pools.Count) { $p.Pool = $p.Pools[0] }
     }
 
     # Last health check of each archive
@@ -161,9 +177,27 @@ function Get-ArchiveIssue {
     # Why an archive cannot be (fully) restored, or "" if it can
     param($Entry)
     if (-not $Entry.Exists) { return "archive file missing" }
-    if ($Entry.PoolArchive -and -not $Entry.Pool) { return "pool manifest missing" }
-    if ($Entry.PoolArchive -and -not $Entry.Pool.Exists) { return "pool archive missing" }
+    foreach ($name in $Entry.PoolArchives) {
+        $pool = Get-EntryPool -Entry $Entry -Archive $name
+        if (-not $pool) { return "pool manifest missing" }
+        if (-not $pool.Exists) { return "pool archive missing" }
+    }
     return ""
+}
+
+function Get-EntryPool {
+    # The catalog entry of one of a project's pools, by archive name ($null if its manifest is missing)
+    param($Entry, [string]$Archive)
+    foreach ($pool in $Entry.Pools) { if ($pool.Archive -eq $Archive) { return $pool } }
+    return $null
+}
+
+function Get-PooledBytesIn {
+    # Bytes of a project's files that are stored in the given pool
+    param($Entry, [string]$Archive)
+    $sum = [long]0
+    foreach ($f in $Entry.PooledFiles) { if ($f["PoolArchive"] -eq $Archive) { $sum += [long](Get-ManifestValue $f "Size" 0) } }
+    return $sum
 }
 
 # ============================================================
@@ -266,12 +300,100 @@ function Expand-PoolFiles {
     }
 }
 
+function New-PartialFilter {
+    # What a partial restore keeps: files under one of $Folders (relative to the project folder, e.g. "Assets\Scripts")
+    # AND matching one of $Patterns (file name, e.g. "*.cs"; a pattern with "\" is matched against the whole path).
+    # Empty Folders or Patterns means "any". Returns $null when both are empty (= full restore).
+    param([string[]]$Folders = @(), [string[]]$Patterns = @())
+    $Folders = @($Folders | Where-Object { $_ } | ForEach-Object { $_.Replace("/", "\").Trim("\") })
+    $Patterns = @($Patterns | Where-Object { $_ } | ForEach-Object { $_.Trim().Replace("/", "\") })
+    if ($Folders.Count -eq 0 -and $Patterns.Count -eq 0) { return $null }
+    return [PSCustomObject]@{
+        Folders   = $Folders
+        Patterns  = $Patterns
+        Wildcards = @($Patterns | ForEach-Object { [PSCustomObject]@{ Whole = $_.Contains("\"); Pattern = [System.Management.Automation.WildcardPattern]::new($_, "IgnoreCase") } })
+    }
+}
+
+function Test-PartialMatch {
+    # Does a file (path relative to the project folder) pass the partial restore filter?
+    param($Filter, [string]$Path)
+    if (-not $Filter) { return $true }
+    $Path = $Path.Replace("/", "\")
+    if ($Filter.Folders.Count -gt 0) {
+        $inFolder = $false
+        foreach ($folder in $Filter.Folders) {
+            if ($Path.StartsWith("$folder\", [System.StringComparison]::OrdinalIgnoreCase)) { $inFolder = $true; break }
+        }
+        if (-not $inFolder) { return $false }
+    }
+    if ($Filter.Wildcards.Count -eq 0) { return $true }
+    $name = [System.IO.Path]::GetFileName($Path)
+    foreach ($w in $Filter.Wildcards) {
+        if ($w.Pattern.IsMatch($(if ($w.Whole) { $Path } else { $name }))) { return $true }
+    }
+    return $false
+}
+
+function Get-PartialFilterText {
+    param($Filter)
+    if (-not $Filter) { return "everything (full restore)" }
+    $parts = @()
+    if ($Filter.Folders.Count) { $parts += "folders: $($Filter.Folders -join ', ')" }
+    if ($Filter.Patterns.Count) { $parts += "files: $($Filter.Patterns -join ', ')" }
+    return ($parts -join "  +  ")
+}
+
+function Get-ArchiveListing {
+    # Files stored in a 7z archive (folders left out): Path as stored ("My Game\Assets\x.png") and Size.
+    # Reads only the archive's header, so it is quick even for big archives.
+    param([string]$ArchivePath)
+
+    if (-not (Resolve-SevenZip)) { throw "7-Zip was not found." }
+    $previous = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        $lines = & $script:SevenZip l -ba -slt -sccUTF-8 $ArchivePath 2>$null
+        if ($LASTEXITCODE -ne 0) { throw "7-Zip could not list $([System.IO.Path]::GetFileName($ArchivePath)) (exit code $LASTEXITCODE)" }
+    }
+    finally { [Console]::OutputEncoding = $previous }
+
+    $files = [System.Collections.Generic.List[object]]::new()
+    $current = $null
+    foreach ($line in $lines) {
+        $cut = $line.IndexOf(" = ")
+        if ($cut -lt 0) { continue }
+        $name = $line.Substring(0, $cut)
+        $value = $line.Substring($cut + 3)
+        switch ($name) {
+            "Path" { $current = [PSCustomObject]@{ Path = $value; Size = [long]0; Folder = $false }; $files.Add($current) }
+            "Size" { if ($current -and $value) { $current.Size = [long]$value } }
+            "Folder" { if ($current -and $value -eq "+") { $current.Folder = $true } }
+            "Attributes" { if ($current -and $value.StartsWith("D")) { $current.Folder = $true } }
+        }
+    }
+    return , @($files | Where-Object { -not $_.Folder })
+}
+
+function Get-RestoreFolderName {
+    # Folder name a restored project gets (before "_2"...): partial restores are kept apart as <name>_partial
+    param($Entry, $Partial)
+    if ($Partial) { return "$($Entry.FolderName)_partial" }
+    return $Entry.FolderName
+}
+
+function Add-RestoreMessage {
+    param($Job, [string]$Text)
+    $Job.Message = if ($Job.Message) { "$($Job.Message); $Text" } else { $Text }
+}
+
 function Restore-ArchivedProjects {
     # Non-interactive core: restores the catalog entries into $Destination, or with -ToOriginal into the
     # folder each project was archived from (SourcePath's parent; "_2" is added if the project is still there).
     # $SkipPool restores projects whose pool is missing without their pooled files.
-    # Returns one result per entry: Project, Target, Status (OK / Incomplete / Failed), Message, Bytes.
-    param([object[]]$Entries, [string]$Destination, [switch]$SkipPool, [switch]$ToOriginal)
+    # $Partial (New-PartialFilter) restores only some folders / files, into <name>_partial.
+    # Returns one result per entry: Project, Target, Status (OK / Incomplete / Skipped / Failed), Message, Bytes.
+    param([object[]]$Entries, [string]$Destination, [switch]$SkipPool, [switch]$ToOriginal, $Partial = $null)
 
     if (-not (Resolve-SevenZip)) { throw "7-Zip was not found." }
 
@@ -291,12 +413,12 @@ function Restore-ArchivedProjects {
     }
 
     try {
-        # --- 1. Extract each project archive into staging ---
+        # --- 1. Extract each project archive (or, for a partial restore, the chosen files) into staging ---
         $index = 0
         $jobs = foreach ($entry in $Entries) {
 
             $index++
-            $result = [PSCustomObject]@{ Project = $entry.Project; Entry = $entry; Target = $null; Status = "Failed"; Message = ""; Bytes = [long]0; Stage = $null }
+            $result = [PSCustomObject]@{ Project = $entry.Project; Entry = $entry; Target = $null; Status = "Failed"; Message = ""; Bytes = [long]0; Stage = $null; Index = $index; PooledFiles = @($entry.PooledFiles); Parent = $null }
             $results.Add($result)
 
             if (-not $entry.Exists) { $result.Message = "archive file missing"; continue }
@@ -304,14 +426,42 @@ function Restore-ArchivedProjects {
             $parent = Get-RestoreParent -Entry $entry -Destination $Destination -ToOriginal:$ToOriginal
             $problem = Test-RestoreParent $parent
             if ($problem) { $result.Message = $problem; Write-Host "Skipping $($entry.Project): $problem" -ForegroundColor Red; continue }
-            $result | Add-Member -NotePropertyName Parent -NotePropertyValue $parent
+            $result.Parent = $parent
+
+            $listPath = $null
+            if ($Partial) {
+                try { $listing = Get-ArchiveListing $entry.ArchivePath }
+                catch { $result.Message = $_.Exception.Message; Write-Host $result.Message -ForegroundColor Red; continue }
+                $wanted = @($listing | Where-Object { Test-PartialMatch -Filter $Partial -Path (Get-ProjectRelativePath $_.Path) } | ForEach-Object { $_.Path })
+                $result.PooledFiles = @($entry.PooledFiles | Where-Object { Test-PartialMatch -Filter $Partial -Path (Get-ProjectRelativePath ([string]$_["Path"])) })
+                if ($wanted.Count -eq 0 -and $result.PooledFiles.Count -eq 0) {
+                    $result.Status = "Skipped"
+                    $result.Message = "no files match the partial restore"
+                    Write-Host "$($entry.Project): $($result.Message)" -ForegroundColor DarkYellow
+                    continue
+                }
+                $result.Message = "partial: $($wanted.Count + $result.PooledFiles.Count) of $($listing.Count + $entry.PooledFiles.Count) files"
+            }
 
             $stage = Join-Path (Get-Staging $parent) "p$index"
             New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
             Write-Host ""
-            Write-Host "[$index/$($Entries.Count)] Extracting $($entry.Archive) ($(Format-Size $entry.ArchiveBytes))" -ForegroundColor Yellow
-            $exitCode = Invoke-SevenZip -WorkingDirectory $stage -Arguments @("x", $entry.ArchivePath, "-o$stage", "-y", "-bso0", "-bsp1")
+            if (-not $Partial) {
+                Write-Host "[$index/$($Entries.Count)] Extracting $($entry.Archive) ($(Format-Size $entry.ArchiveBytes))" -ForegroundColor Yellow
+                $exitCode = Invoke-SevenZip -WorkingDirectory $stage -Arguments @("x", $entry.ArchivePath, "-o$stage", "-y", "-bso0", "-bsp1")
+            }
+            elseif ($wanted.Count -gt 0) {
+                Write-Host "[$index/$($Entries.Count)] Extracting $($wanted.Count) files from $($entry.Archive)" -ForegroundColor Yellow
+                $listPath = Join-Path (Get-Staging $parent) "p$index.list"
+                [System.IO.File]::WriteAllLines($listPath, [string[]]$wanted, [System.Text.UTF8Encoding]::new($false))
+                $exitCode = Invoke-SevenZip -WorkingDirectory $stage -Arguments @("x", $entry.ArchivePath, "-o$stage", "@$listPath", "-scsUTF-8", "-y", "-bso0", "-bsp1")
+                Remove-Item -LiteralPath $listPath -Force -ErrorAction SilentlyContinue
+            }
+            else {
+                Write-Host "[$index/$($Entries.Count)] $($entry.Project): only shared pool files match" -ForegroundColor Yellow
+                $exitCode = 0
+            }
             if ($exitCode -ne 0) {
                 $result.Message = "7-Zip failed (exit code $exitCode)"
                 Write-Host $result.Message -ForegroundColor Red
@@ -322,8 +472,9 @@ function Restore-ArchivedProjects {
             $top = Join-Path $stage $entry.FolderName
             if (-not $entry.FolderName -or -not (Test-Path -LiteralPath $top -PathType Container)) {
                 $dirs = @(Get-ChildItem -LiteralPath $stage -Directory -Force)
-                if ($dirs.Count -ne 1) { $result.Message = "unexpected archive layout (no single project folder)"; continue }
-                $top = $dirs[0].FullName
+                if ($dirs.Count -eq 1) { $top = $dirs[0].FullName }
+                elseif ($Partial -and $dirs.Count -eq 0 -and $entry.FolderName) { New-Item -ItemType Directory -Path $top -Force | Out-Null }
+                else { $result.Message = "unexpected archive layout (no single project folder)"; continue }
             }
             $result.Stage = $top
             $result
@@ -331,60 +482,71 @@ function Restore-ArchivedProjects {
         $jobs = @($jobs)
 
         # --- 2. Shared pool files: one 7-Zip run per pool with every file the selected projects need ---
-        foreach ($poolGroup in @($jobs | Where-Object { $_.Entry.PooledFiles.Count -gt 0 } | Group-Object { $_.Entry.Folder + "|" + $_.Entry.PoolArchive })) {
+        $pairs = @(foreach ($job in $jobs) {
+                foreach ($f in $job.PooledFiles) { [PSCustomObject]@{ Job = $job; File = $f; Key = $job.Entry.Folder + "|" + [string]$f["PoolArchive"] } }
+            })
 
-            $groupJobs = @($poolGroup.Group)
-            $pool = $groupJobs[0].Entry.Pool
+        foreach ($poolGroup in @($pairs | Group-Object Key)) {
+
+            $poolName = [string]$poolGroup.Group[0].File["PoolArchive"]
+            $pool = Get-EntryPool -Entry $poolGroup.Group[0].Job.Entry -Archive $poolName
+            $byJob = @($poolGroup.Group | Group-Object { $_.Job.Index })
 
             if (-not $pool -or -not $pool.Exists) {
-                foreach ($job in $groupJobs) {
-                    if ($SkipPool) { $job.Message = "shared pool missing - $($job.Entry.PooledFiles.Count) pooled files NOT restored"; $job.Status = "Incomplete" }
-                    else { $job.Message = "shared pool $($job.Entry.PoolArchive) missing"; $job.Stage = $null }
+                foreach ($g in $byJob) {
+                    $job = $g.Group[0].Job
+                    if ($SkipPool) { $job.Status = "Incomplete"; Add-RestoreMessage $job "shared pool $poolName missing - $($g.Count) pooled files NOT restored" }
+                    else { Add-RestoreMessage $job "shared pool $poolName missing"; $job.Stage = $null }
                 }
                 continue
             }
 
+            $items = @($poolGroup.Group | Where-Object { $_.Job.Stage })
+            if ($items.Count -eq 0) { continue }
+
             # How often each pool file is used in this run (the last use moves it instead of copying)
             $uses = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::OrdinalIgnoreCase)
-            foreach ($job in $groupJobs) {
-                foreach ($f in $job.Entry.PooledFiles) { $key = ([string]$f["PoolPath"]).Replace("/", "\"); $uses[$key] = 1 + $(if ($uses.ContainsKey($key)) { $uses[$key] } else { 0 }) }
-            }
+            foreach ($item in $items) { $key = ([string]$item.File["PoolPath"]).Replace("/", "\"); $uses[$key] = 1 + $(if ($uses.ContainsKey($key)) { $uses[$key] } else { 0 }) }
 
-            $poolStage = Join-Path (Get-Staging $groupJobs[0].Parent) "pool_$([System.IO.Path]::GetFileNameWithoutExtension($pool.Archive))"
+            $poolStage = Join-Path (Get-Staging $items[0].Job.Parent) "pool_$([System.IO.Path]::GetFileNameWithoutExtension($pool.Archive))"
             Write-Host ""
             Write-Host "Extracting $($uses.Count) shared files from $($pool.Archive)" -ForegroundColor Yellow
             if (-not (Expand-PoolFiles -Pool $pool -PoolPaths @($uses.Keys) -Destination $poolStage)) {
-                foreach ($job in $groupJobs) { $job.Message = "could not extract the shared pool"; $job.Stage = $null }
+                foreach ($g in $byJob) { $job = $g.Group[0].Job; Add-RestoreMessage $job "could not extract the shared pool $poolName"; $job.Stage = $null }
                 continue
             }
 
             $activity = "Placing shared files"
-            $total = ($groupJobs | ForEach-Object { $_.Entry.PooledFiles.Count } | Measure-Object -Sum).Sum
             $done = 0
+            $problems = @{}
             try {
-                foreach ($job in $groupJobs) {
-                    $problems = 0
-                    foreach ($f in $job.Entry.PooledFiles) {
-                        $done++
-                        if ($done % 25 -eq 0) { Write-Progress -Activity $activity -Status "$done of $total" -PercentComplete ([int](100 * $done / $total)) }
+                foreach ($item in $items) {
+                    $done++
+                    if ($done % 25 -eq 0) { Write-Progress -Activity $activity -Status "$done of $($items.Count)" -PercentComplete ([int](100 * $done / $items.Count)) }
 
-                        $poolKey = ([string]$f["PoolPath"]).Replace("/", "\")
-                        $source = Join-Path $poolStage $poolKey
-                        $target = Join-Path $job.Stage (Get-ProjectRelativePath ([string]$f["Path"]))
-                        $uses[$poolKey]--
+                    $f = $item.File
+                    $poolKey = ([string]$f["PoolPath"]).Replace("/", "\")
+                    $source = Join-Path $poolStage $poolKey
+                    $target = Join-Path $item.Job.Stage (Get-ProjectRelativePath ([string]$f["Path"]))
+                    $uses[$poolKey]--
 
-                        if (-not [System.IO.File]::Exists($source)) { $problems++; continue }
+                    $ok = [System.IO.File]::Exists($source)
+                    if ($ok) {
                         [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target)) | Out-Null
                         if ($uses[$poolKey] -le 0) { [System.IO.File]::Move($source, $target, $true) }
                         else { [System.IO.File]::Copy($source, $target, $true); [System.IO.File]::SetLastWriteTimeUtc($target, [System.IO.File]::GetLastWriteTimeUtc($source)) }
-
                         $expected = [long](Get-ManifestValue $f "Size" (-1))
-                        if ($expected -ge 0 -and ([System.IO.FileInfo]::new($target)).Length -ne $expected) { $problems++ }
+                        if ($expected -ge 0 -and ([System.IO.FileInfo]::new($target)).Length -ne $expected) { $ok = $false }
                     }
-                    if ($problems -gt 0) { $job.Status = "Incomplete"; $job.Message = "$problems pooled file(s) missing or with the wrong size" }
+                    if (-not $ok) { $problems[$item.Job.Index] = 1 + [int]$problems[$item.Job.Index] }
                 }
             }
             finally { Write-Progress -Activity $activity -Completed }
+
+            foreach ($g in $byJob) {
+                $job = $g.Group[0].Job
+                if ($problems[$job.Index]) { $job.Status = "Incomplete"; Add-RestoreMessage $job "$($problems[$job.Index]) pooled file(s) from $poolName missing or with the wrong size" }
+            }
 
             Remove-FolderQuietly -Path $poolStage
         }
@@ -392,7 +554,7 @@ function Restore-ArchivedProjects {
         # --- 3. Move finished projects to the restore folder ---
         foreach ($job in $jobs) {
             if (-not $job.Stage) { continue }
-            $job.Target = Get-UniqueFolderPath -Directory $job.Parent -Name $job.Entry.FolderName -Reserved $reserved
+            $job.Target = Get-UniqueFolderPath -Directory $job.Parent -Name (Get-RestoreFolderName -Entry $job.Entry -Partial $Partial) -Reserved $reserved
             [System.IO.Directory]::Move($job.Stage, $job.Target)
             if ($job.Status -ne "Incomplete") { $job.Status = "OK" }
             $job.Bytes = [long]((Get-ChildItem -LiteralPath $job.Target -File -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum)
@@ -407,6 +569,92 @@ function Restore-ArchivedProjects {
     }
 
     return , $results
+}
+
+function Get-RestoreState {
+    # "RESTORED" if a folder with the project's name is in the restore folder, otherwise "ARCHIVED"
+    param($Entry)
+    if ($Config.RestoreDir -and $Entry.FolderName -and [System.IO.Directory]::Exists((Join-Path $Config.RestoreDir $Entry.FolderName))) { return "RESTORED" }
+    return "ARCHIVED"
+}
+
+function Get-EntryFileList {
+    # Every file a full restore of the entry writes: the archive's files plus its pooled files (Path + Size).
+    # Listings are cached in $Cache (archive path -> files) because reading them takes a moment.
+    param($Entry, [hashtable]$Cache)
+    if (-not $Cache.Contains($Entry.ArchivePath)) {
+        $files = [System.Collections.Generic.List[object]]::new()
+        foreach ($f in (Get-ArchiveListing $Entry.ArchivePath)) { $files.Add($f) }
+        foreach ($f in $Entry.PooledFiles) { $files.Add([PSCustomObject]@{ Path = [string]$f["Path"]; Size = [long](Get-ManifestValue $f "Size" 0); Folder = $false }) }
+        $Cache[$Entry.ArchivePath] = $files
+    }
+    return , $Cache[$Entry.ArchivePath]
+}
+
+function Get-PartialEstimate {
+    # Files and bytes a partial restore of the entry would write (needs its listing in $Cache)
+    param($Entry, $Filter, [hashtable]$Cache)
+    $files = 0; $bytes = [long]0
+    foreach ($f in (Get-EntryFileList -Entry $Entry -Cache $Cache)) {
+        if (Test-PartialMatch -Filter $Filter -Path (Get-ProjectRelativePath $f.Path)) { $files++; $bytes += $f.Size }
+    }
+    return [PSCustomObject]@{ Files = $files; Bytes = $bytes }
+}
+
+function Select-PartialRestore {
+    # Lets the user pick folders (up to 3 levels deep, from every selected archive) and file patterns.
+    # Returns the new filter (New-PartialFilter; $null = everything), or $Current if cancelled.
+    param([object[]]$Entries, $Current, [hashtable]$Cache)
+
+    Write-Host ""
+    Write-Host "Reading the contents of $($Entries.Count) archive(s)..." -ForegroundColor DarkCyan
+    $folders = @{}
+    foreach ($entry in $Entries) {
+        try { $files = Get-EntryFileList -Entry $entry -Cache $Cache }
+        catch { Write-Host $_.Exception.Message -ForegroundColor Red; Start-Sleep -Seconds 2; return $Current }
+        foreach ($f in $files) {
+            $parts = (Get-ProjectRelativePath $f.Path).Split("\")
+            for ($depth = 1; $depth -le [Math]::Min(3, $parts.Length - 1); $depth++) {
+                $key = $parts[0..($depth - 1)] -join "\"
+                $info = $folders[$key]
+                if ($null -eq $info) {
+                    $info = [PSCustomObject]@{ Path = $key; Depth = $depth; Bytes = [long]0; Files = 0; Archives = [System.Collections.Generic.HashSet[string]]::new() }
+                    $folders[$key] = $info
+                }
+                $info.Bytes += $f.Size
+                $info.Files++
+                [void]$info.Archives.Add($entry.ArchivePath)
+            }
+        }
+    }
+
+    $list = @($folders.Values | Sort-Object { $_.Path.ToLowerInvariant() })
+    if ($list.Count -eq 0) { Write-Host "These archives have no folders to choose from." -ForegroundColor DarkYellow; Start-Sleep -Seconds 2; return $Current }
+
+    $chosen = if ($Current) { @($Current.Folders) } else { @() }
+    $items = foreach ($info in $list) {
+        $label = ("  " * ($info.Depth - 1)) + ($info.Path.Split("\")[-1]) + "\"
+        $where = if ($Entries.Count -gt 1) { "  in $($info.Archives.Count) of $($Entries.Count) archives" } else { "" }
+        @{ Label = "{0,-44} {1,10} {2,8:N0} files{3}" -f $label, (Format-Size $info.Bytes), $info.Files, $where; Checked = ($chosen -contains $info.Path) }
+    }
+
+    $selection = Read-Checklist -Title "Partial restore: tick the folders to restore (none ticked = all folders)" -Items @($items)
+    if ($null -eq $selection) { return $Current }
+    $pickedFolders = @($selection | ForEach-Object { $list[$_].Path })
+
+    Clear-Host
+    Write-Title "PARTIAL RESTORE - FILE TYPES"
+    Write-Host "Folders: $(ConvertTo-ListText $pickedFolders '(all folders)')" -ForegroundColor White
+    Write-Host "Optionally restore only some files, by name pattern. Examples:" -ForegroundColor Gray
+    Write-Host "  *.cs, *.shader, *.asmdef      scripts and shaders" -ForegroundColor DarkGray
+    Write-Host "  *.unity, *.prefab             scenes and prefabs" -ForegroundColor DarkGray
+    Write-Host "  Assets\Art\*.png              a pattern with \ is matched against the path inside the project" -ForegroundColor DarkGray
+    Write-Host ".meta files are not added automatically: add *.meta to keep them (Unity needs them for GUIDs)." -ForegroundColor DarkGray
+    Write-Host ""
+    $currentPatterns = if ($Current) { @($Current.Patterns) } else { @() }
+    $patterns = Read-ListInput "File patterns ('none' = all files)" $currentPatterns
+
+    return (New-PartialFilter -Folders $pickedFolders -Patterns $patterns)
 }
 
 function Show-RestoreProjects {
@@ -428,17 +676,19 @@ function Show-RestoreProjects {
     $nameWidth = [Math]::Min(40, (@($entries | ForEach-Object { $_.Project.Length }) | Measure-Object -Maximum).Maximum)
     $items = foreach ($e in $entries) {
         $issue = Get-ArchiveIssue $e
-        $poolNote = if ($issue) { "  [$($issue.ToUpper())]" } elseif ($e.PoolArchive) { "  (+ shared pool)" } else { "" }
-        @{ Label = "{0} {1:yyyy-MM-dd HH:mm} {2,10} -> ~{3,-10} {4}{5}" -f $e.Project.PadRight($nameWidth), $e.Created, (Format-Size $e.ArchiveBytes), (Format-Size $e.RestoreBytes), $e.UnityVersion, $poolNote; Checked = $false }
+        $poolNote = if ($issue) { "  [$($issue.ToUpper())]" } elseif ($e.PoolArchives.Count -gt 1) { "  (+ $($e.PoolArchives.Count) shared pools)" } elseif ($e.PoolArchive) { "  (+ shared pool)" } else { "" }
+        @{ Label = "{0} {1,-8} {2:yyyy-MM-dd HH:mm} {3,10} -> ~{4,-10} {5}{6}" -f $e.Project.PadRight($nameWidth), (Get-RestoreState $e), $e.Created, (Format-Size $e.ArchiveBytes), (Format-Size $e.RestoreBytes), $e.UnityVersion, $poolNote; Checked = $false }
     }
 
-    $selection = Read-Checklist -Title "Select archives to restore (name, created, archive size -> restored size, Unity version)" -Items @($items)
+    $selection = Read-Checklist -Title "Select archives to restore (name, RESTORED = already in the restore folder, created, archive size -> restored size, Unity version)" -Items @($items)
     if ($null -eq $selection -or $selection.Count -eq 0) { return }
     $selected = @($selection | ForEach-Object { $entries[$_] })
 
     # --- 2. Options + plan ---
     $skipPool = $false
     $toOriginal = $false
+    $partial = $null
+    $listings = @{}   # archive contents, read once when a partial restore is chosen
     while ($true) {
 
         Clear-Host
@@ -456,13 +706,21 @@ function Show-RestoreProjects {
             Write-Host "Restore to     : restore folder $(Get-RestoreDirText)" -ForegroundColor White
             if ($problem) { Write-Host "  $problem" -ForegroundColor Red }
         }
+        if ($partial) {
+            Write-Host "Restore what   : PARTIAL - $(Get-PartialFilterText $partial)" -ForegroundColor White
+            Write-Host "                 Written to <name>_partial, next to any full copy." -ForegroundColor DarkGray
+        }
+        else { Write-Host "Restore what   : everything (full project)" -ForegroundColor White }
         Write-Host ""
+        $estimates = @{}
+        if ($partial) { foreach ($e in $selected) { $estimates[$e.ArchivePath] = Get-PartialEstimate -Entry $e -Filter $partial -Cache $listings } }
 
         $missingPool = @($selected | Where-Object { $_.PoolArchive -and (Get-ArchiveIssue $_) })
         $selected | Format-Table -AutoSize -Property Project,
+        @{ Name = "State"; Expression = { $state = Get-RestoreState $_; "$($PSStyle.Foreground.($(if ($state -eq 'RESTORED') { 'Green' } else { 'Cyan' })))$state$($PSStyle.Reset)" } },
         @{ Name = "Created"; Expression = { $_.Created.ToString("yyyy-MM-dd HH:mm") } },
         @{ Name = "Archive"; Expression = { Format-Size $_.ArchiveBytes }; Alignment = "Right" },
-        @{ Name = "Restored"; Expression = { "~" + (Format-Size $_.RestoreBytes) }; Alignment = "Right" },
+        @{ Name = "Restored"; Expression = { if ($partial) { $est = $estimates[$_.ArchivePath]; "$($est.Files) files, ~$(Format-Size $est.Bytes)" } else { "~" + (Format-Size $_.RestoreBytes) } }; Alignment = "Right" },
         @{ Name = "Shared files"; Expression = { if ($_.PooledFiles.Count) { "$($_.PooledFiles.Count) ($(Format-Size $_.PooledBytes))" } else { "-" } }; Alignment = "Right" },
         @{ Name = "Preset"; Expression = { $_.Preset } },
         @{ Name = "Restores to"; Expression = {
@@ -470,11 +728,12 @@ function Show-RestoreProjects {
                 $parent = Get-RestoreParent -Entry $_ -Destination $restoreDir -ToOriginal:$toOriginal
                 $parentProblem = Test-RestoreParent $parent
                 if ($parentProblem) { return "CANNOT: $parentProblem" }
-                Get-UniqueFolderPath -Directory $parent -Name $_.FolderName -Reserved $reserved
+                Get-UniqueFolderPath -Directory $parent -Name (Get-RestoreFolderName -Entry $_ -Partial $partial) -Reserved $reserved
             }
         } | Out-Host
 
-        $needed = [long](($selected | Measure-Object RestoreBytes -Sum).Sum)
+        $neededOf = { param($e) if ($partial) { $estimates[$e.ArchivePath].Bytes } else { $e.RestoreBytes } }
+        $needed = [long](($selected | ForEach-Object { & $neededOf $_ } | Measure-Object -Sum).Sum)
         Write-Host "Total restored size: ~$(Format-Size $needed)" -ForegroundColor Yellow
         if (-not $problem) {
             # Free space per target drive
@@ -483,7 +742,7 @@ function Show-RestoreProjects {
                 $parent = Get-RestoreParent -Entry $e -Destination $restoreDir -ToOriginal:$toOriginal
                 if (Test-RestoreParent $parent) { continue }
                 $driveRoot = [System.IO.Path]::GetPathRoot((ConvertTo-NormalPath $parent))
-                $byDrive[$driveRoot] = [long]$byDrive[$driveRoot] + $e.RestoreBytes
+                $byDrive[$driveRoot] = [long]$byDrive[$driveRoot] + (& $neededOf $e)
             }
             foreach ($driveRoot in $byDrive.Keys) {
                 try {
@@ -496,7 +755,7 @@ function Show-RestoreProjects {
         }
 
         $notRestorable = @($selected | Where-Object { $_.Preset -ne $Presets["Restorable"].Label })
-        if ($notRestorable.Count -gt 0) {
+        if ($notRestorable.Count -gt 0 -and -not $partial) {
             Write-Host "Not made with the 'Restorable project' preset (may not open in Unity as is): $(ConvertTo-ListText @($notRestorable.Project))" -ForegroundColor DarkYellow
         }
         if ($missingPool.Count -gt 0) {
@@ -509,6 +768,8 @@ function Show-RestoreProjects {
         Write-Host "Enter - Start restoring" -ForegroundColor Green
         Write-Host "O     - Restore to: $(if ($toOriginal) { 'restore folder (switch back)' } else { 'original location (where each project was archived from)' })" -ForegroundColor Cyan
         Write-Host "D     - Change restore folder" -ForegroundColor Cyan
+        Write-Host "P     - Partial restore: choose folders / file types$(if ($partial) { ' (change)' })" -ForegroundColor Cyan
+        if ($partial) { Write-Host "F     - Full restore (forget the partial choice)" -ForegroundColor Cyan }
         if ($missingPool.Count -gt 0) { Write-Host "M     - Missing pool: skip those projects / restore them incomplete" -ForegroundColor Cyan }
         Write-Host "Esc   - Cancel" -ForegroundColor DarkGray
 
@@ -518,6 +779,8 @@ function Show-RestoreProjects {
             "D" { [void](Set-RestoreDir) }
             "O" { $toOriginal = -not $toOriginal }
             "M" { $skipPool = -not $skipPool }
+            "P" { $partial = Select-PartialRestore -Entries $selected -Current $partial -Cache $listings }
+            "F" { $partial = $null }
             "Escape" { return }
         }
         if ($key.Key -eq "Enter") {
@@ -536,7 +799,7 @@ function Show-RestoreProjects {
     # --- 3. Restore ---
     $started = Get-Date
     try {
-        $results = Restore-ArchivedProjects -Entries $toRestore -Destination $Config.RestoreDir -SkipPool:$skipPool -ToOriginal:$toOriginal
+        $results = Restore-ArchivedProjects -Entries $toRestore -Destination $Config.RestoreDir -SkipPool:$skipPool -ToOriginal:$toOriginal -Partial $partial
     }
     catch {
         Write-Host "Restore failed: $($_.Exception.Message)" -ForegroundColor Red
@@ -553,7 +816,8 @@ function Show-RestoreProjects {
     Message | Out-Host
 
     $ok = @($results | Where-Object { $_.Status -eq "OK" }).Count
-    Write-Host "$ok of $($results.Count) restored completely in $(Format-Duration ((Get-Date) - $started).TotalSeconds)." -ForegroundColor $(if ($ok -eq $results.Count) { "Green" } else { "DarkYellow" })
+    $how = if ($partial) { "restored (partial)" } else { "restored completely" }
+    Write-Host "$ok of $($results.Count) $how in $(Format-Duration ((Get-Date) - $started).TotalSeconds)." -ForegroundColor $(if ($ok -eq $results.Count) { "Green" } else { "DarkYellow" })
     Write-Host "Unity rebuilds the Library folder the first time a restored project is opened." -ForegroundColor DarkGray
     Wait-ReturnOrExit
 }
@@ -968,9 +1232,11 @@ function Show-ArchiveStatistics {
     # Each project's share of its pool archive: pool size split by how many pooled bytes each user takes from it
     foreach ($p in $projects) {
         $share = [long]0
-        if ($p.Pool -and $p.Pool.Exists) {
-            $refBytes = [long](($p.Pool.Users | Measure-Object PooledBytes -Sum).Sum)
-            if ($refBytes -gt 0) { $share = [long]($p.Pool.ArchiveBytes * $p.PooledBytes / $refBytes) }
+        foreach ($pool in $p.Pools) {
+            if (-not $pool.Exists) { continue }
+            $refBytes = [long]0
+            foreach ($user in $pool.Users) { $refBytes += Get-PooledBytesIn -Entry $user -Archive $pool.Archive }
+            if ($refBytes -gt 0) { $share += [long]($pool.ArchiveBytes * (Get-PooledBytesIn -Entry $p -Archive $pool.Archive) / $refBytes) }
         }
         $p | Add-Member -NotePropertyName PoolShareBytes -NotePropertyValue $share -Force
         $p | Add-Member -NotePropertyName EffectiveBytes -NotePropertyValue ($p.ArchiveBytes + $share) -Force
@@ -1048,7 +1314,7 @@ function Show-ArchiveStatistics {
         @{ Name = "Status"; Expression = {
                 $issue = Get-ArchiveIssue $_
                 if ($issue) { return $issue.ToUpper() }
-                if ($_.Pool -and $_.Pool.Health -and $_.Pool.Health["Result"] -ne "OK") { return "POOL $($_.Pool.Health["Result"])" }
+                foreach ($pool in $_.Pools) { if ($pool.Health -and $pool.Health["Result"] -ne "OK") { return "POOL $($pool.Health["Result"])" } }
                 $health = Get-HealthText $_
                 if ($health) { return $health }
                 if (-not $_.Verified) { return "not verified" }

@@ -151,6 +151,7 @@ _Archives/
 - The pool is created and verified first. If it fails, the projects are archived self-contained instead.
 - A pooled project can only be deleted when both its archive and its pool verified.
 - **Keep the pool with its archives:** without it, the pooled files can't be restored.
+- **Existing pools are reused.** When you archive more projects later (even a single one), files that an existing pool in the output folder already holds (same size and SHA256) are not stored again: the new manifest points at that pool, and the pool's manifest adds the new archive to `UsedBy`. Only pools that verified when they were made, are still there and did not fail their last health check are used. Files shared by the new projects but not in any pool go into a new pool as before, so a project can use more than one pool (its manifest then has `SharedPools`, a list, instead of `SharedPool`).
 
 The option is off by default and is remembered.
 
@@ -160,12 +161,19 @@ The option is off by default and is remembered.
 
 Restores archived projects into the **restore folder** (set in Settings; it must be different from the projects root folders), or, with **O**, back to their **original location** (the folder each project was archived from, taken from the manifest's `SourcePath`):
 
-- Lists every archive in the output folder(s) with its date, archive size, restored size and Unity version.
+- Lists every archive in the output folder(s) with its state (**RESTORED** if a folder with the project's name is already in the restore folder, otherwise **ARCHIVED**), date, archive size, restored size and Unity version.
 - Shows where each project will go, the total restored size and the free space on the restore drive before starting.
 - Extracts the project archive, then takes its pooled files from the `_SharedAssets_*.7z` (one 7-Zip run per pool, only the files needed) and checks their sizes against the manifest.
 - Never overwrites: if `<restore folder>\<project>` exists, the project goes to `<project>_2`, `<project>_3`... The same applies to the original location (a project that is still there gets a `_2` copy next to it). Projects whose original drive is not connected are not restored.
 - If the pool is missing, those projects are skipped, or (your choice) restored without their pooled files and marked *Incomplete*.
 - Work happens in a staging folder (`.uat_restore_*`) inside the target folder, which is removed afterwards.
+
+**Partial restore (P):** restore only some folders or files instead of the whole project, for example just the scripts.
+
+- Tick folders (up to three levels deep, e.g. `Assets\_Project\Scripts`) from the contents of the selected archives, with their sizes. Nothing ticked means all folders.
+- Optionally give file patterns: `*.cs, *.shader` matches file names; a pattern with `\` (`Assets\Art\*.png`) matches the path inside the project. Add `*.meta` if you want the `.meta` files too.
+- The options screen then shows how many files and bytes each project will restore. Only those files are extracted (and only the pooled files that match are taken from the pool).
+- A partial restore goes to `<project>_partial` (never over a full copy) and does not count as a restored project. **F** goes back to a full restore.
 
 The restore code is in `UnityProjectsRestoreTool.ps1`, which the main script loads.
 
@@ -329,6 +337,8 @@ UnityProjectsArchiveTool/
 |✅| Done   | Restore Tool               | Restore archived projects using the manifest (including shared pool files).     |
 |✅| Done   | Archive Statistics         | Sizes, restored size and shared-pool share of every archive.                    |
 |✅| Done   | Archive Health Check       | Re-check archives against their manifest SHA256 (and optionally 7-Zip test).    |
+|✅| Done   | Partial Restore            | Restore only chosen folders / file types from an archive.                       |
+|✅| Done   | Shared Pool Reuse          | New archives take files that an existing pool already holds from that pool.     |
 |🎯| Todo   | Unity Hub Discovery        | Find projects from Unity Hub's project list, wherever they are.                 |
 |🎯| Todo   | Logging System             | Save detailed logs for automation or CI workflows.                              |
 |🎯| Todo   | CLI Parameters             | Non-interactive archive/cleanup runs for scheduled tasks.                       |

@@ -11,7 +11,7 @@ param(
 Set-StrictMode -Version Latest
 
 $scriptDir = $PSScriptRoot
-$ScriptVersion = @(0, 7, 0)
+$ScriptVersion = @(0, 8, 0)
 $ConfigPath = Join-Path $scriptDir "UnityArchiveTool.settings.json"
 
 # ------------------------------------------------------------
@@ -1701,15 +1701,15 @@ function Write-ArchiveManifest {
 
     param($Info, [System.Collections.IDictionary]$Settings, [string]$PresetKey, [string[]]$Roots, $Result, [string]$ArchivePath)
 
-    # Files stored once in a shared pool archive instead of this archive (restore copies them back)
-    $sharedPool = $null
+    # Files stored once in a shared pool archive instead of this archive (restore copies them back):
+    # the pool made in this run and/or existing pools the files were found in
+    $note = "Files listed here are not in this archive. Extract PoolPath from the pool archive to Path (both relative to the projects root)."
+    $poolRefs = @()
     if ($Result.Pool -and $Result.Pooled.Count -gt 0) {
-        $sharedPool = [ordered]@{
-            Archive = Split-Path $Result.Pool.Archive -Leaf
-            SHA256  = $Result.Pool.SHA256
-            Note    = "Files listed here are not in this archive. Extract PoolPath from the pool archive to Path (both relative to the projects root)."
-            Files   = @($Result.Pooled)
-        }
+        $poolRefs += [ordered]@{ Archive = Split-Path $Result.Pool.Archive -Leaf; SHA256 = $Result.Pool.SHA256; Note = $note; Files = @($Result.Pooled) }
+    }
+    foreach ($group in @($Result.Reused | Group-Object { $_.Pool.Name })) {
+        $poolRefs += [ordered]@{ Archive = $group.Name; SHA256 = $group.Group[0].Pool.SHA256; Note = $note; Files = @($group.Group | ForEach-Object { $_.Entry }) }
     }
 
     $manifest = [ordered]@{
@@ -1734,9 +1734,11 @@ function Write-ArchiveManifest {
         CompressionRatio = [Math]::Round($Result.ArchiveBytes / [Math]::Max([long]1, [long]$Result.InputBytes), 4)
         SHA256           = $Result.SHA256
         Verified         = $Result.Verified
-        PooledBytes      = $Result.PooledBytes
-        SharedPool       = $sharedPool
+        PooledBytes      = $Result.PooledBytes + $Result.ReusedBytes
+        # One pool: "SharedPool" (same format as before 0.8). Several: "SharedPools" list.
+        SharedPool       = if ($poolRefs.Count -eq 1) { $poolRefs[0] } else { $null }
     }
+    if ($poolRefs.Count -gt 1) { $manifest["SharedPools"] = @($poolRefs) }
 
     $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$ArchivePath.manifest.json" -Encoding utf8
 }
@@ -1876,6 +1878,8 @@ function New-SharedPools {
             Pool         = $null
             Pooled       = @()
             PooledBytes  = [long]0
+            Reused       = @()
+            ReusedBytes  = [long]0
         }
 
         foreach ($g in $groups) {
@@ -1919,6 +1923,197 @@ function Undo-SharedPool {
         $job.Pooled.Clear()
         $job.PooledBytes = [long]0
         $job.Pool = $null
+    }
+}
+
+function Get-FileHashes {
+    # Full SHA256 of the candidates (objects with FullName, Length, Ticks, Root), taken from the hash cache
+    # when known, otherwise read (and saved for next time). Returns a hashtable FullName -> hash.
+    param([object[]]$Candidates)
+
+    $script:LastHashStats = [PSCustomObject]@{ Compared = $Candidates.Count; FromCache = 0; Copies = 0; Read = 0; Unreadable = 0; BytesRead = [long]0; Seconds = 0.0 }
+    $stats = $script:LastHashStats
+    $hashes = @{}
+    $fileInfo = @{}
+    $unknown = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($c in $Candidates) {
+        $store = $null
+        $relative = $null
+        if ($c.Root) {
+            $relative = Get-RootRelativePath -Root $c.Root -FullName $c.FullName
+            if ($relative) { $store = Get-HashStore -Root $c.Root }
+        }
+        $fileInfo[$c.FullName] = @{ Store = $store; Relative = $relative }
+        if ($store) {
+            $known = Resolve-KnownHash -Store $store -Relative $relative -Length $c.Length -Ticks $c.Ticks
+            if ($known) {
+                $hashes[$c.FullName] = $known.Hash
+                if ($known.Kind -eq "Copy") { $stats.Copies++ } else { $stats.FromCache++ }
+                continue
+            }
+        }
+        $unknown.Add($c)
+    }
+
+    if ($unknown.Count -gt 0) {
+        $read = Invoke-FileHashing -Files @($unknown)
+        foreach ($c in $unknown) {
+            $hash = $read[$c.FullName]
+            if (-not $hash) { $stats.Unreadable++; continue }
+            $hashes[$c.FullName] = $hash
+            $stats.Read++
+            $info = $fileInfo[$c.FullName]
+            if ($info.Store) { Set-HashEntry -Store $info.Store -Relative $info.Relative -Length $c.Length -Ticks $c.Ticks -Hash $hash }
+        }
+    }
+
+    Save-HashStores
+    return $hashes
+}
+
+function Get-ReusablePools {
+    # Shared pools already in an output folder that new archives can take files from:
+    # verified when made, archive file present, and not marked bad by the last health check.
+    param([string]$Folder)
+
+    $pools = [System.Collections.Generic.List[object]]::new()
+    if (-not $Folder -or -not [System.IO.Directory]::Exists($Folder)) { return , $pools }
+
+    $health = @{}
+    if (Get-Command Get-HealthStore -ErrorAction SilentlyContinue) { $health = Get-HealthStore -Folder $Folder }
+
+    foreach ($file in [System.IO.Directory]::EnumerateFiles($Folder, "_SharedAssets_*.7z.manifest.json")) {
+
+        try { $m = Get-Content -Raw -LiteralPath $file | ConvertFrom-Json -AsHashtable }
+        catch { continue }
+        if ($m["Type"] -ne "SharedAssetPool" -or -not $m["Verified"]) { continue }
+
+        $name = if ($m["ArchiveFile"]) { [string]$m["ArchiveFile"] } else { [System.IO.Path]::GetFileName($file) -replace '\.manifest\.json$', '' }
+        $archive = Join-Path $Folder $name
+        if (-not [System.IO.File]::Exists($archive)) { continue }
+        if ($health.Contains($name) -and $health[$name]["Result"] -ne "OK") { continue }
+
+        # "size|sha256" -> file entry (PoolPath, SHA256, Size)
+        $bySize = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($f in @($m["Files"])) {
+            if ($null -eq $f -or -not $f["SHA256"] -or -not $f["PoolPath"]) { continue }
+            $key = "$([long]$f["Size"])|$($f["SHA256"])"
+            if (-not $bySize.ContainsKey($key)) { $bySize[$key] = $f }
+        }
+        if ($bySize.Count -eq 0) { continue }
+
+        $pools.Add([PSCustomObject]@{
+                Name         = $name
+                Archive      = $archive
+                SHA256       = [string]$m["SHA256"]
+                ManifestPath = $file
+                Files        = $bySize
+                ReusedCount  = 0          # files this run takes from the pool
+                ReusedBytes  = [long]0
+            })
+    }
+
+    return , $pools
+}
+
+function Add-ReusedPoolFiles {
+    # Files of the jobs that an existing pool in the same output folder already holds (same size + SHA256)
+    # are left out of the new archives; their manifests point at that pool instead. Returns the pools used.
+    param([object[]]$Jobs)
+
+    $used = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($outGroup in ($Jobs | Group-Object OutputDir)) {
+
+        $pools = Get-ReusablePools -Folder $outGroup.Name
+        if ($pools.Count -eq 0) { continue }
+
+        $sizes = [System.Collections.Generic.HashSet[long]]::new()
+        foreach ($pool in $pools) { foreach ($f in $pool.Files.Values) { [void]$sizes.Add([long]$f["Size"]) } }
+
+        # Only files with the size of a pool file can match: hash just those
+        $candidates = [System.Collections.Generic.List[object]]::new()
+        foreach ($job in $outGroup.Group) {
+            $workingDir = [System.IO.Path]::GetDirectoryName($job.Info.FullName)
+            foreach ($rel in $job.List.Files) {
+                if ($rel.EndsWith(".meta", [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+                $file = [System.IO.FileInfo]::new((Join-Path $workingDir $rel))
+                if (-not $file.Exists -or -not $sizes.Contains($file.Length)) { continue }
+                $candidates.Add([PSCustomObject]@{ Job = $job; Relative = $rel; FullName = $file.FullName; Length = $file.Length; Ticks = $file.LastWriteTimeUtc.Ticks; Root = $job.Info.Root })
+            }
+        }
+        if ($candidates.Count -eq 0) { continue }
+
+        Write-Host "Checking $($candidates.Count) file(s) against $($pools.Count) existing shared pool(s) in $($outGroup.Name)..." -ForegroundColor DarkCyan
+        $hashes = Get-FileHashes -Candidates @($candidates)
+
+        foreach ($c in $candidates) {
+            $hash = $hashes[$c.FullName]
+            if (-not $hash) { continue }
+            $key = "$($c.Length)|$hash"
+            foreach ($pool in $pools) {
+                $entry = $null
+                if (-not $pool.Files.TryGetValue($key, [ref]$entry)) { continue }
+                $c.Job.Reused.Add([PSCustomObject]@{
+                        Entry = [ordered]@{ Path = $c.Relative; PoolPath = [string]$entry["PoolPath"]; SHA256 = $hash; Size = $c.Length }
+                        Pool  = $pool
+                    })
+                $c.Job.ReusedBytes += $c.Length
+                $pool.ReusedCount++
+                $pool.ReusedBytes += $c.Length
+                if (-not $used.Contains($pool)) { $used.Add($pool) }
+                break
+            }
+        }
+
+        # Take the reused files out of each project's list (their .meta files stay with the project)
+        foreach ($job in $outGroup.Group) {
+            if ($job.Reused.Count -eq 0) { continue }
+            $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($r in $job.Reused) { [void]$set.Add($r.Entry.Path) }
+            $list = [PSCustomObject]@{
+                Files = [System.Collections.Generic.List[string]]@($job.List.Files | Where-Object { -not $set.Contains($_) })
+                Bytes = $job.List.Bytes - $job.ReusedBytes
+            }
+            $job.List = $list
+            $job.FullList = $list   # a new pool that fails falls back to this list, never to the reused files
+        }
+    }
+
+    return , $used
+}
+
+function Update-ReusedPoolManifests {
+    # Adds the new archives to UsedBy (and their bytes to SavedBytes) in the manifests of the reused pools
+    param([object[]]$Results)
+
+    $byPool = @{}
+    foreach ($r in $Results) {
+        if ($r.Status -eq "Failed" -or $r.Reused.Count -eq 0) { continue }
+        foreach ($item in $r.Reused) {
+            $path = $item.Pool.ManifestPath
+            if (-not $byPool.Contains($path)) { $byPool[$path] = [PSCustomObject]@{ Archives = [System.Collections.Generic.List[string]]::new(); Bytes = [long]0 } }
+            $name = Split-Path $r.Archive -Leaf
+            if (-not $byPool[$path].Archives.Contains($name)) { $byPool[$path].Archives.Add($name) }
+            $byPool[$path].Bytes += [long]$item.Entry.Size
+        }
+    }
+
+    foreach ($path in $byPool.Keys) {
+        try {
+            $m = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json -AsHashtable
+            $usedBy = [System.Collections.Generic.List[string]]::new()
+            foreach ($name in @($m["UsedBy"]) + @($byPool[$path].Archives)) { if ($name -and -not $usedBy.Contains($name)) { $usedBy.Add($name) } }
+            $m["UsedBy"] = @($usedBy)
+            $m["SavedBytes"] = [long]$m["SavedBytes"] + $byPool[$path].Bytes
+            $m["Updated"] = (Get-Date).ToString("o")
+            # Write next to it first, then replace, so a failed write never leaves a broken manifest
+            $temp = "$path.tmp"
+            $m | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $temp -Encoding utf8
+            Move-Item -LiteralPath $temp -Destination $path -Force
+        }
+        catch { Write-Host "Could not update the pool manifest $path : $($_.Exception.Message)" -ForegroundColor DarkYellow }
     }
 }
 
@@ -2059,7 +2254,7 @@ function New-ProjectArchive {
         Write-Host "Exclude patterns : $(ConvertTo-ListText $settings.ExcludePatterns)" -ForegroundColor White
         Write-Host "Include patterns : $(ConvertTo-ListText $settings.IncludePatterns)  (always included)" -ForegroundColor White
         Write-Host "Compression      : 7z LZMA2 solid, $(Get-LevelName)" -ForegroundColor White
-        $poolText = if ($settings.SharedPool) { "On - files of $(Format-Size $Config.Dedup.MinBytes)+ found in several selected projects are stored once in _SharedAssets_*.7z" } else { "Off - every archive is self-contained" }
+        $poolText = if ($settings.SharedPool) { "On - files of $(Format-Size $Config.Dedup.MinBytes)+ found in several selected projects are stored once in _SharedAssets_*.7z; files already in an existing pool are taken from it" } else { "Off - every archive is self-contained" }
         Write-Host "Shared pool      : $poolText" -ForegroundColor White
         Write-Host "Output folder    : $(Get-OutputDirText)" -ForegroundColor White
         Write-Host ""
@@ -2129,6 +2324,8 @@ function New-ProjectArchive {
                 Pool        = $null
                 Pooled      = [System.Collections.Generic.List[object]]::new()
                 PooledBytes = [long]0
+                Reused      = [System.Collections.Generic.List[object]]::new()   # files already in an existing pool
+                ReusedBytes = [long]0
             })
     }
 
@@ -2151,14 +2348,15 @@ function New-ProjectArchive {
     }
 
     # Shared asset pool: files found in several projects of the same root are stored once
+    # (files an existing pool in the output folder already holds are taken from that pool first)
     $pools = [System.Collections.Generic.List[object]]::new()
+    $reusedPools = @()
     if ($settings.SharedPool) {
-        if ($jobs.Count -lt 2) {
-            Write-Host "Shared pool is on, but it needs 2+ projects from the same root - archiving normally." -ForegroundColor DarkGray
-        }
-        else {
-            $pools = New-SharedPools -Jobs @($jobs)
-            if ($pools.Count -eq 0) { Write-Host "No shared files found - every archive will be self-contained." -ForegroundColor DarkGray }
+        $reusedPools = Add-ReusedPoolFiles -Jobs @($jobs)
+        if ($jobs.Count -ge 2) { $pools = New-SharedPools -Jobs @($jobs) }
+        if ($pools.Count -eq 0 -and $reusedPools.Count -eq 0) {
+            $why = if ($jobs.Count -lt 2) { "nothing in the existing pools, and a new pool needs 2+ projects from the same root" } else { "no shared files found" }
+            Write-Host "Shared pool: $why - every archive will be self-contained." -ForegroundColor DarkGray
         }
     }
 
@@ -2167,14 +2365,18 @@ function New-ProjectArchive {
     @{ Name = "Project"; Expression = { $_.Info.Name } },
     @{ Name = "Files"; Expression = { $_.List.Files.Count }; Alignment = "Right" },
     @{ Name = "To compress"; Expression = { Format-Size $_.List.Bytes }; Alignment = "Right" },
-    @{ Name = "In pool"; Expression = { if ($_.Pooled.Count) { "$($_.Pooled.Count) files, $(Format-Size $_.PooledBytes)" } else { "-" } }; Alignment = "Right" },
+    @{ Name = "New pool"; Expression = { if ($_.Pooled.Count) { "$($_.Pooled.Count) files, $(Format-Size $_.PooledBytes)" } else { "-" } }; Alignment = "Right" },
+    @{ Name = "Existing pool"; Expression = { if ($_.Reused.Count) { "$($_.Reused.Count) files, $(Format-Size $_.ReusedBytes)" } else { "-" } }; Alignment = "Right" },
     @{ Name = "On disk"; Expression = { Format-Size $_.Info.TotalBytes }; Alignment = "Right" },
     @{ Name = "Output"; Expression = { $_.OutputDir } } | Out-Host
 
     foreach ($pool in $pools) {
         Write-Host "Shared pool ($($pool.Root)): $($pool.Files.Count) files, $(Format-Size $pool.InputBytes) stored once - saves $(Format-Size $pool.SavedBytes)" -ForegroundColor Green
     }
-    if ($pools.Count -gt 0) {
+    foreach ($rp in $reusedPools) {
+        Write-Host "Existing pool $($rp.Name): $($rp.ReusedCount) files, $(Format-Size $rp.ReusedBytes) already stored there - not stored again" -ForegroundColor Green
+    }
+    if ($pools.Count -gt 0 -or $reusedPools.Count -gt 0) {
         Write-Host "Archives that use a pool need its _SharedAssets_*.7z to be restored completely - keep them together." -ForegroundColor DarkYellow
     }
 
@@ -2261,10 +2463,12 @@ function New-ProjectArchive {
             Pool         = $job.Pool
             Pooled       = @($job.Pooled)
             PooledBytes  = $job.PooledBytes
+            Reused       = @($job.Reused)
+            ReusedBytes  = $job.ReusedBytes
         }
         $results.Add($result)
 
-        $poolNote = if ($job.Pool) { " + $($job.Pooled.Count) files in the shared pool" } else { "" }
+        $poolNote = if ($job.Pool -or $job.Reused.Count) { " + $($job.Pooled.Count + $job.Reused.Count) files in shared pools" } else { "" }
         Write-Host ""
         Write-Host "[$index/$($jobs.Count)] Compressing $($p.Name) ($($job.List.Files.Count) files, $(Format-Size $job.List.Bytes)$poolNote)" -ForegroundColor Yellow
 
@@ -2289,6 +2493,7 @@ function New-ProjectArchive {
         try { Write-PoolManifest -Pool $pool -Results @($results) }
         catch { Write-Host "Could not write the pool manifest: $($_.Exception.Message)" -ForegroundColor Red }
     }
+    if ($reusedPools.Count -gt 0) { Update-ReusedPoolManifests -Results @($results) }
 
     Clear-ProjectCache
 
@@ -2299,12 +2504,16 @@ function New-ProjectArchive {
     @{ Name = "Input"; Expression = { Format-Size $_.InputBytes }; Alignment = "Right" },
     @{ Name = "Archive"; Expression = { if ($_.ArchiveBytes) { Format-Size $_.ArchiveBytes } else { "-" } }; Alignment = "Right" },
     @{ Name = "Ratio"; Expression = { if ($_.ArchiveBytes) { "{0:P0}" -f ($_.ArchiveBytes / [Math]::Max([long]1, [long]$_.InputBytes)) } else { "-" } }; Alignment = "Right" },
-    @{ Name = "In pool"; Expression = { if ($_.PooledBytes) { Format-Size $_.PooledBytes } else { "-" } }; Alignment = "Right" },
+    @{ Name = "In pool"; Expression = { if ($_.PooledBytes + $_.ReusedBytes) { Format-Size ($_.PooledBytes + $_.ReusedBytes) } else { "-" } }; Alignment = "Right" },
     Status,
     @{ Name = "Verified"; Expression = { if ($_.Verified) { "yes" } else { "NO" } } } | Out-Host
 
     if ($pools.Count -gt 0) {
-        Write-Host "Saved by the shared pool: $(Format-Size (($pools | Measure-Object SavedBytes -Sum).Sum)) of input" -ForegroundColor Green
+        Write-Host "Saved by the new shared pool: $(Format-Size (($pools | Measure-Object SavedBytes -Sum).Sum)) of input" -ForegroundColor Green
+    }
+    $reusedTotal = [long](($results | Where-Object { $_.Status -ne "Failed" } | Measure-Object ReusedBytes -Sum).Sum)
+    if ($reusedTotal -gt 0) {
+        Write-Host "Saved by reusing existing pools: $(Format-Size $reusedTotal) of input" -ForegroundColor Green
     }
     Write-Host "Archives saved to: $($outputDirs -join ', ')" -ForegroundColor Gray
 
@@ -2336,7 +2545,10 @@ function New-ProjectArchive {
 
     Write-Host "Projects to delete:" -ForegroundColor Red
     $toDelete | ForEach-Object { Write-Host "  $($_.FullName)" -ForegroundColor Red }
-    $poolArchives = @($results | Where-Object { $_.Pool -and $toDelete -contains $_.Info } | ForEach-Object { $_.Pool.Archive } | Select-Object -Unique)
+    $poolArchives = @($results | Where-Object { $toDelete -contains $_.Info } | ForEach-Object {
+            if ($_.Pool) { $_.Pool.Archive }
+            foreach ($item in $_.Reused) { $item.Pool.Archive }
+        } | Select-Object -Unique)
     if ($poolArchives.Count -gt 0) {
         Write-Host ""
         Write-Host "These archives depend on a shared pool - keep it with them, or they cannot be fully restored:" -ForegroundColor DarkYellow
