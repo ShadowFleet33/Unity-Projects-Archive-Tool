@@ -11,7 +11,7 @@ param(
 Set-StrictMode -Version Latest
 
 $scriptDir = $PSScriptRoot
-$ScriptVersion = @(0, 6, 1)
+$ScriptVersion = @(0, 7, 0)
 $ConfigPath = Join-Path $scriptDir "UnityArchiveTool.settings.json"
 
 # ------------------------------------------------------------
@@ -76,6 +76,7 @@ function Get-DefaultConfig {
     [ordered]@{
         RootPaths        = @($scriptDir)
         OutputDir        = ""          # empty = <project's root>\_Archives
+        RestoreDir       = ""          # where restored projects go (not a root folder); empty = asked on first restore
         SevenZipPath     = ""          # empty = auto-detect
         CompressionLevel = 7
         CleanupFolders   = @("Library", "Temp", "obj", "Logs")
@@ -2435,6 +2436,86 @@ function Export-DuplicateReport {
     return $base
 }
 
+function Write-DuplicateGroups {
+    # Duplicate groups by content type, by project and largest first. Also used for saved reports
+    # (Archive Statistics); -ProjectStatus adds a column to the per-project table.
+    param([object[]]$Groups, [switch]$MultiRoot, [scriptblock]$ProjectStatus)
+
+    Write-Host ""
+    Write-Host "By content type:" -ForegroundColor Cyan
+    $groups | Group-Object Category | ForEach-Object {
+        [PSCustomObject]@{
+            Category = $_.Name
+            Groups   = $_.Count
+            Wasted   = [long](($_.Group | Measure-Object Wasted -Sum).Sum)
+        }
+    } | Sort-Object Wasted -Descending | Format-Table -AutoSize -Property Category,
+    @{ Name = "Groups"; Expression = { $_.Groups }; Alignment = "Right" },
+    @{ Name = "Wasted"; Expression = { Format-Size $_.Wasted }; Alignment = "Right" } | Out-Host
+
+    # Per project: how much of its content also exists elsewhere
+    Write-Host "By project (content that has an identical copy elsewhere):" -ForegroundColor Cyan
+    $perProject = @{}
+    foreach ($g in $groups) {
+        foreach ($f in $g.Files) {
+            $row = $perProject[$f.ProjectPath]
+            if ($null -eq $row) {
+                $row = [PSCustomObject]@{ Project = $f.Project; ProjectPath = $f.ProjectPath; Root = $f.Root; Files = 0; Bytes = [long]0 }
+                $perProject[$f.ProjectPath] = $row
+            }
+            $row.Files++
+            $row.Bytes += $g.Length
+        }
+    }
+    $projectColumns = @("Project",
+        @{ Name = "Files"; Expression = { $_.Files }; Alignment = "Right" },
+        @{ Name = "Shared size"; Expression = { Format-Size $_.Bytes }; Alignment = "Right" })
+    if ($MultiRoot) { $projectColumns += "Root" }
+    if ($ProjectStatus) { $projectColumns += @{ Name = "Now"; Expression = $ProjectStatus } }
+    $perProject.Values | Sort-Object Bytes -Descending | Format-Table -AutoSize -Property $projectColumns | Out-Host
+
+    $top = 20
+    Write-Host "Largest duplicates (top $([Math]::Min($top, $groups.Count)) of $($groups.Count)):" -ForegroundColor Cyan
+    $groups | Select-Object -First $top | Format-Table -AutoSize -Property `
+    @{ Name = "File"; Expression = { if ($_.Name.Length -gt 40) { $_.Name.Substring(0, 37) + "..." } else { $_.Name } } },
+    @{ Name = "Size"; Expression = { Format-Size $_.Length }; Alignment = "Right" },
+    @{ Name = "Copies"; Expression = { $_.Copies }; Alignment = "Right" },
+    @{ Name = "Wasted"; Expression = { Format-Size $_.Wasted }; Alignment = "Right" },
+    @{ Name = "Projects"; Expression = {
+            if ($_.ProjectCount -eq 1) { "$($_.Files[0].Project) (same project)" }
+            else {
+                $names = @($_.Files | ForEach-Object { $_.Project } | Select-Object -Unique)
+                $text = $names -join ", "
+                if ($text.Length -gt 50) { $text = $text.Substring(0, 47) + "..." }
+                $text
+            }
+        }
+    } | Out-Host
+}
+
+function Show-DuplicateGroupPicker {
+    # Pick one duplicate group and list every copy of it
+    param([object[]]$Groups)
+
+    $items = foreach ($g in $Groups) {
+        @{ Label = "{0,-40} {1,10}  x{2}  {3}" -f $g.Name, (Format-Size $g.Length), $g.Copies, $g.Category }
+    }
+    $pick = Read-Checklist -Title "Pick a duplicate to inspect" -Items @($items) -Single
+    if ($null -eq $pick) { return }
+
+    $g = $Groups[$pick[0]]
+    Clear-Host
+    Write-Title "DUPLICATE: $($g.Name)"
+    Write-Host "Size   : $(Format-Size $g.Length)   Copies: $($g.Copies)   Wasted: $(Format-Size $g.Wasted)" -ForegroundColor White
+    Write-Host "SHA256 : $($g.SHA256)" -ForegroundColor DarkGray
+    Write-Host ""
+    foreach ($f in $g.Files) { Write-Host "  $($f.FullName)" -ForegroundColor Gray }
+    Write-Host ""
+    Write-Host "Press any key to go back..." -ForegroundColor DarkGray
+    Clear-KeyBuffer
+    [void](Read-KeyPress)
+}
+
 function Show-DuplicateAssets {
 
     Write-Title "DUPLICATE ASSETS"
@@ -2482,55 +2563,7 @@ function Show-DuplicateAssets {
 
         if ($groups.Count -gt 0) {
 
-            Write-Host ""
-            Write-Host "By content type:" -ForegroundColor Cyan
-            $groups | Group-Object Category | ForEach-Object {
-                [PSCustomObject]@{
-                    Category = $_.Name
-                    Groups   = $_.Count
-                    Wasted   = [long](($_.Group | Measure-Object Wasted -Sum).Sum)
-                }
-            } | Sort-Object Wasted -Descending | Format-Table -AutoSize -Property Category,
-            @{ Name = "Groups"; Expression = { $_.Groups }; Alignment = "Right" },
-            @{ Name = "Wasted"; Expression = { Format-Size $_.Wasted }; Alignment = "Right" } | Out-Host
-
-            # Per project: how much of its content also exists elsewhere
-            Write-Host "By project (content that has an identical copy elsewhere):" -ForegroundColor Cyan
-            $perProject = @{}
-            foreach ($g in $groups) {
-                foreach ($f in $g.Files) {
-                    $row = $perProject[$f.ProjectPath]
-                    if ($null -eq $row) {
-                        $row = [PSCustomObject]@{ Project = $f.Project; Root = $f.Root; Files = 0; Bytes = [long]0 }
-                        $perProject[$f.ProjectPath] = $row
-                    }
-                    $row.Files++
-                    $row.Bytes += $g.Length
-                }
-            }
-            $projectColumns = @("Project",
-                @{ Name = "Files"; Expression = { $_.Files }; Alignment = "Right" },
-                @{ Name = "Shared size"; Expression = { Format-Size $_.Bytes }; Alignment = "Right" })
-            if ($multiRoot) { $projectColumns += "Root" }
-            $perProject.Values | Sort-Object Bytes -Descending | Format-Table -AutoSize -Property $projectColumns | Out-Host
-
-            $top = 20
-            Write-Host "Largest duplicates (top $([Math]::Min($top, $groups.Count)) of $($groups.Count)):" -ForegroundColor Cyan
-            $groups | Select-Object -First $top | Format-Table -AutoSize -Property `
-            @{ Name = "File"; Expression = { if ($_.Name.Length -gt 40) { $_.Name.Substring(0, 37) + "..." } else { $_.Name } } },
-            @{ Name = "Size"; Expression = { Format-Size $_.Length }; Alignment = "Right" },
-            @{ Name = "Copies"; Expression = { $_.Copies }; Alignment = "Right" },
-            @{ Name = "Wasted"; Expression = { Format-Size $_.Wasted }; Alignment = "Right" },
-            @{ Name = "Projects"; Expression = {
-                    if ($_.ProjectCount -eq 1) { "$($_.Files[0].Project) (same project)" }
-                    else {
-                        $names = @($_.Files | ForEach-Object { $_.Project } | Select-Object -Unique)
-                        $text = $names -join ", "
-                        if ($text.Length -gt 50) { $text = $text.Substring(0, 47) + "..." }
-                        $text
-                    }
-                }
-            } | Out-Host
+            Write-DuplicateGroups -Groups $groups -MultiRoot:$multiRoot
 
             Write-Host "Tip: Archive Projects > S (Shared asset pool) stores these files once when the projects are archived together." -ForegroundColor DarkGray
         }
@@ -2550,26 +2583,7 @@ function Show-DuplicateAssets {
 
         switch ($key.Key) {
 
-            "D" {
-                if ($groups.Count -eq 0) { break }
-                $items = foreach ($g in $groups) {
-                    @{ Label = "{0,-40} {1,10}  x{2}  {3}" -f $g.Name, (Format-Size $g.Length), $g.Copies, $g.Category }
-                }
-                $pick = Read-Checklist -Title "Pick a duplicate to inspect" -Items @($items) -Single
-                if ($null -eq $pick) { break }
-
-                $g = $groups[$pick[0]]
-                Clear-Host
-                Write-Title "DUPLICATE: $($g.Name)"
-                Write-Host "Size   : $(Format-Size $g.Length)   Copies: $($g.Copies)   Wasted: $(Format-Size $g.Wasted)" -ForegroundColor White
-                Write-Host "SHA256 : $($g.SHA256)" -ForegroundColor DarkGray
-                Write-Host ""
-                foreach ($f in $g.Files) { Write-Host "  $($f.FullName)" -ForegroundColor Gray }
-                Write-Host ""
-                Write-Host "Press any key to go back..." -ForegroundColor DarkGray
-                Clear-KeyBuffer
-                [void](Read-KeyPress)
-            }
+            "D" { if ($groups.Count -gt 0) { Show-DuplicateGroupPicker -Groups $groups } }
 
             "E" {
                 if ($groups.Count -eq 0) { break }
@@ -2906,11 +2920,12 @@ function Show-Settings {
 
         Write-Host "1 - Projects root folders: $((Get-RootPaths) -join '; ')" -ForegroundColor Cyan
         Write-Host "2 - Archive output folder: $outputText" -ForegroundColor Cyan
-        Write-Host "3 - 7-Zip path           : $sevenZipText" -ForegroundColor Cyan
-        Write-Host "4 - Compression level    : $(Get-LevelName)" -ForegroundColor Cyan
-        Write-Host "5 - Cleanup folders      : $(ConvertTo-ListText $Config.CleanupFolders)" -ForegroundColor Cyan
-        Write-Host "6 - Duplicate detection  : min $(Format-Size $Config.Dedup.MinBytes), trust copies $(if ($Config.Dedup.TrustCopies) { 'on' } else { 'off' }), threads $(Get-HashThreadsText)" -ForegroundColor Cyan
-        Write-Host "7 - Back" -ForegroundColor DarkGray
+        Write-Host "3 - Restore folder       : $(Get-RestoreDirText)" -ForegroundColor Cyan
+        Write-Host "4 - 7-Zip path           : $sevenZipText" -ForegroundColor Cyan
+        Write-Host "5 - Compression level    : $(Get-LevelName)" -ForegroundColor Cyan
+        Write-Host "6 - Cleanup folders      : $(ConvertTo-ListText $Config.CleanupFolders)" -ForegroundColor Cyan
+        Write-Host "7 - Duplicate detection  : min $(Format-Size $Config.Dedup.MinBytes), trust copies $(if ($Config.Dedup.TrustCopies) { 'on' } else { 'off' }), threads $(Get-HashThreadsText)" -ForegroundColor Cyan
+        Write-Host "8 - Back" -ForegroundColor DarkGray
         Write-Host ""
         Write-Host "Settings file: $ConfigPath" -ForegroundColor DarkGray
 
@@ -2931,7 +2946,9 @@ function Show-Settings {
                 }
             }
 
-            "3" {
+            "3" { [void](Set-RestoreDir) }
+
+            "4" {
                 Write-Host ""
                 $path = (Read-Host "Path to 7z.exe (blank = auto-detect)").Trim().Trim('"')
                 if (-not $path -or (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -2942,9 +2959,9 @@ function Show-Settings {
                 else { Write-Host "File not found: $path" -ForegroundColor Red; Start-Sleep -Seconds 2 }
             }
 
-            "4" { Select-CompressionLevel; Save-ToolConfig }
+            "5" { Select-CompressionLevel; Save-ToolConfig }
 
-            "5" {
+            "6" {
                 Write-Host ""
                 Write-Host "Unity regenerates: Library, Temp, obj, Logs. Optional: UserSettings (editor layout), Build, Builds." -ForegroundColor DarkGray
                 $folders = Read-ListInput "Cleanup folders" $Config.CleanupFolders
@@ -2955,9 +2972,9 @@ function Show-Settings {
                 }
             }
 
-            "6" { Show-DedupSettings }
+            "7" { Show-DedupSettings }
 
-            "7" { return }
+            "8" { return }
         }
     }
 }
@@ -2994,6 +3011,16 @@ function Initialize-ScriptEnvironment {
             }
         }
     }
+
+    # Staging folders of an interrupted restore (restore folder, or a root for "original location")
+    foreach ($dir in @((Get-RootPaths) + @($Config["RestoreDir"]) | Where-Object { $_ } | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+        foreach ($staging in Get-ChildItem -LiteralPath $dir -Directory -Force -Filter ".uat_restore_*" -ErrorAction SilentlyContinue) {
+            Write-Host "Removing leftover restore staging folder: $($staging.FullName)" -ForegroundColor DarkYellow
+            try { Remove-FolderQuietly -Path $staging.FullName }
+            catch { Write-Host "Failed to remove $($staging.FullName) : $_" -ForegroundColor Red }
+        }
+    }
 }
 
 function Exit-Tool {
@@ -3025,10 +3052,28 @@ function Show-Header {
         $label = "         "
     }
 
-    Write-Host "Output  : $(Get-OutputDirText)" -ForegroundColor Gray
+    $archiveCount = try { Get-ArchiveCount } catch { 0 }
+    Write-Host "Output  : $(Get-OutputDirText)  ($archiveCount archived projects)" -ForegroundColor Gray
+    $restoredCount = try { Get-RestoredCount } catch { 0 }
+    Write-Host "Restore : $(Get-RestoreDirText)  ($restoredCount restored projects)" -ForegroundColor Gray
     if ($sevenZip) { Write-Host "7-Zip   : $sevenZip" -ForegroundColor Gray }
     else { Write-Host "7-Zip   : NOT FOUND (winget install 7zip.7zip)" -ForegroundColor Red }
     Write-Host "============================================================" -ForegroundColor DarkCyan
+}
+
+# ============================================================
+# Restore + archive statistics (separate file, same session)
+# ============================================================
+$RestoreToolPath = Join-Path $scriptDir "UnityProjectsRestoreTool.ps1"
+if (Test-Path -LiteralPath $RestoreToolPath) { . $RestoreToolPath }
+else {
+    Write-Host "Missing $RestoreToolPath - Restore and Archive Statistics are unavailable." -ForegroundColor Red
+    function Get-ArchiveCount { return 0 }
+    function Get-RestoreDirText { return "(restore tool missing)" }
+    function Get-RestoredCount { return 0 }
+    function Set-RestoreDir { Write-Host "Restore tool file is missing." -ForegroundColor Red; Start-Sleep -Seconds 2; return $false }
+    function Show-RestoreProjects { Write-Host "Restore tool file is missing: $RestoreToolPath" -ForegroundColor Red; Wait-ReturnOrExit }
+    function Show-ArchiveStatistics { Write-Host "Restore tool file is missing: $RestoreToolPath" -ForegroundColor Red; Wait-ReturnOrExit }
 }
 
 # ============================================================
@@ -3073,11 +3118,13 @@ while ($true) {
     Write-Host "3 - Cleanup Projects" -ForegroundColor Yellow
     Write-Host "4 - Backup Scripts" -ForegroundColor Green
     Write-Host "5 - Archive Projects (Compress + Verify + Optional Delete)" -ForegroundColor DarkYellow
-    Write-Host "6 - Duplicate Assets" -ForegroundColor Magenta
-    Write-Host "7 - Settings" -ForegroundColor Gray
-    Write-Host "8 - Exit" -ForegroundColor Red
+    Write-Host "6 - Restore Projects (from archives + shared pool)" -ForegroundColor DarkGreen
+    Write-Host "7 - Archive Statistics" -ForegroundColor DarkCyan
+    Write-Host "8 - Duplicate Assets" -ForegroundColor Magenta
+    Write-Host "9 - Settings" -ForegroundColor Gray
+    Write-Host "0 - Exit" -ForegroundColor Red
     Write-Host ""
-    Write-Host "Select an option (1-8) or press ESC to exit: " -ForegroundColor Gray
+    Write-Host "Select an option (0-9) or press ESC to exit: " -ForegroundColor Gray
 
     Clear-KeyBuffer
     $key = Read-KeyPress
@@ -3092,8 +3139,10 @@ while ($true) {
         "3" { Clear-UnityProjectCache }
         "4" { Backup-UnityScripts }
         "5" { New-ProjectArchive }
-        "6" { Show-DuplicateAssets }
-        "7" { Show-Settings }
-        "8" { Exit-Tool }
+        "6" { Show-RestoreProjects }
+        "7" { Show-ArchiveStatistics }
+        "8" { Show-DuplicateAssets }
+        "9" { Show-Settings }
+        "0" { Exit-Tool }
     }
 }

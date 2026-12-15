@@ -156,12 +156,56 @@ The option is off by default and is remembered.
 
 ---
 
+### Restore Projects
+
+Restores archived projects into the **restore folder** (set in Settings; it must be different from the projects root folders), or, with **O**, back to their **original location** (the folder each project was archived from, taken from the manifest's `SourcePath`):
+
+- Lists every archive in the output folder(s) with its date, archive size, restored size and Unity version.
+- Shows where each project will go, the total restored size and the free space on the restore drive before starting.
+- Extracts the project archive, then takes its pooled files from the `_SharedAssets_*.7z` (one 7-Zip run per pool, only the files needed) and checks their sizes against the manifest.
+- Never overwrites: if `<restore folder>\<project>` exists, the project goes to `<project>_2`, `<project>_3`... The same applies to the original location (a project that is still there gets a `_2` copy next to it). Projects whose original drive is not connected are not restored.
+- If the pool is missing, those projects are skipped, or (your choice) restored without their pooled files and marked *Incomplete*.
+- Work happens in a staging folder (`.uat_restore_*`) inside the target folder, which is removed afterwards.
+
+The restore code is in `UnityProjectsRestoreTool.ps1`, which the main script loads.
+
+> The pool is a solid archive: taking a few files out of a large pool means 7-Zip has to decompress the pool up to those files, which can take minutes. Restoring several projects that use the same pool at once reads it only once.
+
+---
+
+### Archive Statistics
+
+A summary of everything in the output folder(s):
+
+- number of archives and projects (and older copies of the same project), shared pools
+- size on disk, total restored size, space saved, space saved by the shared pool
+- Unity versions (colored by age: Unity 6 / 6000+ green, 2021-2023 yellow, older red) and render pipelines (HDRP, URP, BIRP)
+- per project: Unity version (same colors), render pipeline, archive size, **estimated restored size**, **% of the project stored in the shared pool**, its share of the pool archive, ratio of (archive + pool share) to restored size, and status (missing archive or pool, not verified)
+- per pool: files, original and archive size, how many of the archives that use it still exist
+
+Press **S** to sort by size, name, date or pooled percentage.
+
+Press **D** to view a saved duplicate report (`DuplicateAssets_*.json`, saved with Duplicate Assets > E) without scanning again. It shows the same breakdown as Duplicate Assets, plus what happened to each project since the report: archived (with or without the pool), still on disk, or gone. **R** opens an older report.
+
+#### Archive health check
+
+Archives can go bad over the years (bad sectors on an old hard drive, a failed copy). Press **H** in Archive Statistics to check them:
+
+- **Quick:** reads each archive and compares its SHA256 with the one saved in its manifest when it was created and verified. If they match, the file is bit for bit what was verified, so it will restore. About 2 minutes per 15 GB on a typical hard drive.
+- **Full:** also test-extracts each archive with 7-Zip. Much slower. Also checks archives whose manifest has no hash, and tells you whether a damaged archive can still be extracted.
+- Archives never checked, with a problem, or not checked for 90 days are preselected. Pools are checked too.
+- Press **Esc** to stop after the current archive. Finished results are kept.
+- Results are saved in `<archive folder>\.uat\health.json` and shown in the statistics with the date of the check (`OK (<date>)`, `CHANGED`, `TEST FAILED`, `MISSING`). A project whose pool is damaged shows `POOL ...`.
+
+---
+
 ### Settings
 
 The following are stored in `UnityArchiveTool.settings.json` next to the script:
 
 - projects root folders (add or remove; type a path or browse)
 - archive output folder (default `_Archives` inside each project's root folder)
+- restore folder (where restored projects go)
 - 7-Zip path (auto-detected by default)
 - compression level
 - cleanup folders
@@ -207,10 +251,14 @@ pwsh .\UnityProjectsArchiveTool.ps1 -RootPath "D:\UnityProjects", "F:\UnityProje
 3 - Cleanup Projects
 4 - Backup Scripts
 5 - Archive Projects (Compress + Verify + Optional Delete)
-6 - Duplicate Assets
-7 - Settings
-8 - Exit
+6 - Restore Projects (from archives + shared pool)
+7 - Archive Statistics
+8 - Duplicate Assets
+9 - Settings
+0 - Exit
 ```
+
+The header shows the number of projects in each root folder, the number of archived projects in the output folder, and the number of restored projects in the restore folder.
 
 Press **ESC** at any time to exit the tool.
 
@@ -220,10 +268,12 @@ Press **ESC** at any time to exit the tool.
 
 ```txt
 1 → View dashboard
-6 → Find duplicate assets
+8 → Find duplicate assets
 3 → Cleanup projects
 4 → Backup scripts
 5 → Archive projects (and optionally delete the originals)
+7 → Check the archive statistics
+6 → Restore a project when you need it again
 ```
 
 ---
@@ -232,6 +282,7 @@ Press **ESC** at any time to exit the tool.
 
 - Nothing is deleted without confirmation.
 - Archiving never modifies or deletes source files.
+- Restoring never overwrites an existing folder.
 - Originals can only be deleted after their archive verified, you must type `DELETE`, and the Recycle Bin is offered.
 - Projects open in the Unity editor are detected and skipped.
 
@@ -255,6 +306,7 @@ Press **ESC** at any time to exit the tool.
 UnityProjectsArchiveTool/
 │
 ├─ UnityProjectsArchiveTool.ps1
+├─ UnityProjectsRestoreTool.ps1        (restore + archive statistics, loaded by the main script)
 ├─ UnityProjectsDummyDataGenerator.ps1
 └─ README.md
 ```
@@ -274,7 +326,9 @@ UnityProjectsArchiveTool/
 |✅| Done   | Asset Statistics           | Per-project breakdown by asset type and largest files.                          |
 |✅| Done   | Multi-Drive Support        | Allow for selection of mutiple directories across drives                        |
 |✅| Done   | Asset Deduplication        | Duplicate Assets report and an optional shared asset pool when archiving.       |
-|🎯| Todo   | Restore Tool               | Restore archived projects using the manifest (including shared pool files).     |
+|✅| Done   | Restore Tool               | Restore archived projects using the manifest (including shared pool files).     |
+|✅| Done   | Archive Statistics         | Sizes, restored size and shared-pool share of every archive.                    |
+|✅| Done   | Archive Health Check       | Re-check archives against their manifest SHA256 (and optionally 7-Zip test).    |
 |🎯| Todo   | Unity Hub Discovery        | Find projects from Unity Hub's project list, wherever they are.                 |
 |🎯| Todo   | Logging System             | Save detailed logs for automation or CI workflows.                              |
 |🎯| Todo   | CLI Parameters             | Non-interactive archive/cleanup runs for scheduled tasks.                       |

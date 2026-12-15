@@ -4,3 +4,5 @@ ScriptBackups/
 TEST_UnityProject_*/
 UPAT.log
 .uat/
+graphify-out/
+.Claude/
